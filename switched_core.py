@@ -200,14 +200,6 @@ def _op_id() -> str:
     )
 
 
-# adfoc.us 的文档 GET 必须带 Accept: text/html —— requests 默认的 Accept: */* 会拿到
-# 200 + 0 字节空页（历史日志里的「直刷页面无 my_key（0B）」）。Accept-Language 不在这里给，
-# 沿用 ad_sess 的默认值，避免和后续 /credit /state /skip 的请求头不一致。
-AD_DOC_HEADERS = {
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-}
-
-
 def _adfoc_state_a(key: str) -> dict:
     base = 1560 + random.randint(0, 180)
     return {
@@ -338,16 +330,21 @@ class SwitchedClient:
         tok_el = soup.select_one('input[name="_token"]')
         if tok_el and tok_el.get("value"):
             self._csrf = str(tok_el["value"])
+        else:
+            meta_csrf = soup.select_one('meta[name="csrf-token"]')
+            if meta_csrf and meta_csrf.get("content"):
+                self._csrf = str(meta_csrf["content"])
 
         m_uid = re.search(r"var\s+userId\s*=\s*(\d+)", html)
         if m_uid:
             self._lv_uid = m_uid.group(1)
 
         providers = []
-        for row in soup.select(".pct-way"):
-            name_el = row.select_one(".pct-way-name")
-            pays_el = row.select_one(".pct-way-pays")
-            notes = [(n.get_text() or "").strip() for n in row.select(".pct-note")]
+        rows = soup.select(".ph-earn-rows .ph-earn-row") or soup.select(".pct-way")
+        for row in rows:
+            name_el = row.select_one(".ph-eco-title, .pct-way-name")
+            pays_el = row.select_one(".ph-eco-muted, .pct-way-pays")
+            notes = [(n.get_text() or "").strip() for n in row.select(".ph-earn-small, .pct-note")]
             inp = row.select_one('input[name="provider"]')
             anchor = row.select_one('a[href*="/tokens/return/"]')
             name_txt = (name_el.get_text() or "").strip() if name_el else ""
@@ -387,23 +384,33 @@ class SwitchedClient:
             })
 
         bal_main, bal_sub = None, None
-        bal_el = soup.select_one(".pct .pct-balance")
+        bal_el = soup.select_one(".pct .pct-balance") or soup.select_one(".ph-eco-card .ph-eco-value")
         if bal_el:
-            bal_main = (bal_el.get_text() or "").strip()
-        pct = soup.select_one(".pct")
-        if pct:
-            for n in pct.select(".pct-note"):
-                fm = re.match(r"^([\d.]+)\s+of a Cloud Token", (n.get_text() or "").strip())
-                if fm:
-                    bal_sub = fm.group(1)
+            raw_bal = (bal_el.get_text() or "").strip()
+            bm = re.match(r"^([\d.,]+)", raw_bal)
+            bal_main = bm.group(1) if bm else raw_bal
+        if bal_main is None:
+            for item in soup.select(".phv2-balance-item"):
+                lbl_el = item.select_one(".phv2-balance-label")
+                val_el = item.select_one(".phv2-balance-value")
+                if lbl_el and val_el and "cloud token" in (lbl_el.get_text() or "").strip().lower():
+                    bal_main = (val_el.get_text() or "").strip()
                     break
+        for n in soup.select(".pct .pct-note, .ph-eco-card .ph-eco-small, .ph-eco-card .ph-earn-small"):
+            fm = re.match(r"^([\d.]+)\s+of a Cloud Token", (n.get_text() or "").strip())
+            if fm:
+                bal_sub = fm.group(1)
+                break
 
         streak = {"text": "–", "claimable": False, "action": None, "token": None}
         for sec in soup.select("section"):
             txt = sec.get_text(" ", strip=True)
             if not re.search(r"Daily streak", txt, re.I):
                 continue
-            dm = re.search(r"Claimed today \(day (\d+)\)", txt, re.I)
+            dm = (
+                re.search(r"Claimed today \(day (\d+)\)", txt, re.I)
+                or re.search(r"\bDay\s+(\d+)\s*[·•\-]\s*claimed\b", txt, re.I)
+            )
             if dm:
                 streak = {"text": f"D{dm.group(1)}", "claimable": False, "action": None, "token": None}
             else:
@@ -501,14 +508,14 @@ class SwitchedClient:
                 page = ad_sess.get(
                     entry_url,
                     headers={
-                        "Referer": f"{self.origin}/tokens",
-                        **AD_DOC_HEADERS,
+                        "Referer": f"{self.origin}/",
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     },
                     timeout=self.timeout,
                     allow_redirects=True,
                 )
                 if page.status_code != 200:
-                    raise ProviderError(f"adfocus 页面 HTTP {page.status_code}")
+                    raise ProviderError(f"adfocus 页面 HTTP {page.status_code}（{page.url}）")
                 entry_url = page.url
                 html = page.text or ""
 
@@ -517,7 +524,7 @@ class SwitchedClient:
                 or re.search(r'value=["\']([^"\']+)["\'][^>]*id=["\']my_key["\']', html)
             )
             if not m_key:
-                raise ProviderError(f"adfocus 页面未找到 my_key（{len(html)}B）")
+                raise ProviderError(f"adfocus 页面未找到 my_key（{len(html)}B，url={entry_url}）")
             key = m_key.group(1)
 
             m_back = (
@@ -550,7 +557,7 @@ class SwitchedClient:
                 )
             except Exception as exc:
                 log(f"[adfocus] state(a) 请求异常：{exc}")
-            wait_b = max(1.2, 8.5 - (time.monotonic() - t0))
+            wait_b = max(1.2, 9.6 - (time.monotonic() - t0))
             if _sleep_cancelable(wait_b, stop_event):
                 return False
             try:
@@ -570,7 +577,7 @@ class SwitchedClient:
                 log(f"[adfocus] skip 请求异常：{exc}")
 
             if back_url:
-                left = 11.0 - (time.monotonic() - t0)
+                left = 11.8 - (time.monotonic() - t0)
                 if left > 0 and _sleep_cancelable(left, stop_event):
                     return False
                 full_back = urljoin(entry_url, back_url)

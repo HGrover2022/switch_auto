@@ -1,0 +1,20 @@
+# 运行时配置与敏感凭据
+config.yaml
+
+# 虚拟环境与 Python 缓存
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# 日志、PID 与锁文件
+*.log
+*.pid
+.restart.lock
+.session_key
+.snap_cache.json
+
+# 抓包与临时文件
+*.har
+.DS_Store
+Thumbs.db

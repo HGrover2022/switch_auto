@@ -47,7 +47,7 @@ if ss -lntp 2>/dev/null | grep -q ":${PORT} "; then
   exit 1
 fi
 
-nohup "$PY" -B -u web_app.py >> web_app.log 2>&1 < /dev/null 9>&- &
+nohup "$PY" -B -u web_app.py >> web_app.err.log 2>&1 < /dev/null 9>&- &
 echo $! > web_app.pid
 
 for _ in $(seq 1 15); do

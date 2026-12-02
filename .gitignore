@@ -9,10 +9,12 @@ __pycache__/
 
 # 日志、PID 与锁文件
 *.log
+*.log.*
 *.pid
 .restart.lock
 .session_key
 .snap_cache.json
+.runtime_state.json
 
 # 抓包与临时文件
 *.har

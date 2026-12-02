@@ -24,13 +24,13 @@
 | 服务重启脚本 | `restart.sh` | 并发锁、内存 AST 语法预检、`/healthz` 任务占用保护、`/proc` 精准停服与 `nohup -B -u` 拉起探活 |
 | Cookie 复制示例图 | `assets/cookie_guide.png` | 静态图示资源，通过 `/assets/cookie_guide.png` 内嵌展示于「Cookie与设置」页底部 |
 
-- 启动与缓存流：`web_app.py::_bootstrap` 复制 `config.example.yaml` → 读取 `.snap_cache.json` 预热 `STATE["snap"]` → 启动 `sched_loop` 与 `keepalive_loop` 后台线程 → `ThreadingHTTPServer` 仅监听 `127.0.0.1:50914`（无密码登录，远程通过 SSH 端口转发访问）。
+- 启动与缓存流：`web_app.py::_bootstrap` 复制 `config.example.yaml` → 读取 `.snap_cache.json` 与 `.runtime_state.json` 预热 `STATE["snap"]` 与冷却态 `STATE["fails"]` → 启动 `sched_loop` 与 `keepalive_loop` 后台线程 → `ThreadingHTTPServer` 监听配置端口。
 - 单总开关守护流：`POST /api/run`（手动）或 `sched_loop`（定时）打开总开关 → 持续循环：刷新 `snapshot()` 并更新缓存 → 自动领取每日连签 → 检查所有启用项目是否今日全部完成（完成则自动关闭总开关）→ 按 `quote` 降序挑选未满额且未冷却渠道执行；若未满额渠道均在冷却中，保持总开关开启并可中断休眠至 `min(cool_until) + 3s` 后自动继续。
 - 首屏秒开与异步刷新流：前端加载/F5 时先从 `localStorage('sw_snap_cache')` 零等待渲染上次缓存 → `poll()` 同步服务端 `.snap_cache.json` 与运行态 → 若已配置 Cookie，自动发一次 `POST /api/refresh {"async": true}`（带 `refreshing` 并发去重）在后台拉取最新面板快照并落盘更新。
-- `adfocus` 直刷流：`snapshot()` 刷新 `_token` → `POST /tokens/earn`（`allow_redirects=False` 取 `Location`，避免污染面板 Session）→ 独立 `ad_sess` 拉取页面并提取 `my_key`/接口前缀（`/serve/nx` 或 `/serve`）→ 依次 `POST /credit` → `/state`(a) → 补足 8.5s 后 `/state`(b) → `/skip` → 补足 11s 后经 `urljoin` 回跳 `back_url` 或 `/next?t=` 入账。
-- `linkvertise` 直刷流：`snapshot()` 获取 `anchor` 与 `var userId` → `lv_encode` 加密目标地址 → 后台异步触发 `TABOOLA_SYNC` 获取 `user_id` → 独立 `lv_sess` 循环 `getContent` 处理 `WaitTask`/`AdTask`（固定取 `ads[0]`，若含 Taboola 负载则异步上报 `available`/`visible` 后停留 `15.6~17.6s`，携带 `cqreferrer` 头提交 `completeTask`，失败时自动兜底无 `completion_token` 重试一次）→ 拿到 `DetailPageTargetData.url` 后 `_hit_back` 入账。
-- 保活与 Cookie 回写流：`keepalive_loop` 每 15s 巡检，按间隔调用 `ping_session()`（`GET /tokens`）与 `ping_vps()`（缓存 `/vps` UUID 列表后 `GET /vps/<uuid>`）→ 每次面板请求后 `_sync_cookies()` 将新 `Set-Cookie` 原子回写 `config.yaml`。
-- 重启部署流：`restart.sh` 获取 `.restart.lock` → `python -B` 内存 `ast.parse` 检查 → `GET /healthz` 确认 `running=false` → 按 `/proc/<pid>/cwd` 与 `cmdline` 终止旧 `web_app.py` → 等 50914 端口释放 → `nohup .venv/bin/python -B -u web_app.py >> web_app.log 2>&1 < /dev/null 9>&- &` → 轮询 `/healthz` 确认就绪。
+- `adfocus` 直刷流：`snapshot()` 刷新 `_token` → `POST /tokens/earn`（`allow_redirects=False` 取 `Location`，避免污染面板 Session）→ 独立 `ad_sess` 拉取页面并提取 `my_key`/接口前缀（`/serve/nx` 或 `/serve`）→ 依次 `POST /credit` → `/state`(a) → 补足 9.6s 后 `/state`(b) → `/skip` → 补足 11.8s 后经 `urljoin` 回跳 `back_url` 或 `/next?t=` 入账。
+- `linkvertise` 直刷流：`snapshot()` 获取 `anchor` 与 `var userId` → `lv_encode` 加密目标地址（模块级缓存 `linkvertise.js` RSA 公钥）→ 后台异步触发 `TABOOLA_SYNC` 获取 `user_id` → 独立 `lv_sess` 循环 `getContent` 处理 `WaitTask`/`AdTask`（固定取 `ads[0]`，若含 Taboola 负载则异步上报 `available`/`visible` 后停留 `15.6~17.6s`，携带 `cqreferrer` 头提交 `completeTask`，失败时自动兜底无 `completion_token` 重试一次）→ 拿到 `DetailPageTargetData.url` 后 `_hit_back` 入账。
+- 保活与 Cookie 回写流：`keepalive_loop` 每 15s 巡检，复用共享线程安全 `SwitchedClient` 按间隔调用 `ping_session()`（`GET /tokens`）与 `ping_vps()`（缓存 `/vps` UUID 列表后 `GET /vps/<uuid>`）→ 每次面板请求后 `_sync_cookies()` 按 key 合并新 `Set-Cookie` 并原子回写 `config.yaml`。
+- 重启部署流：`restart.sh` 获取 `.restart.lock` → `python -B` 内存 `ast.parse` 检查 → `GET /healthz` 确认 `running=false` → 按 `/proc/<pid>/cwd` 与 `cmdline` 终止旧 `web_app.py` → 等 50914 端口释放 → `nohup .venv/bin/python -B -u web_app.py >> web_app.err.log 2>&1 < /dev/null 9>&- &`（运行日志由 `RotatingFileHandler` 写入 `web_app.log`）→ 轮询 `/healthz` 确认就绪。
 
 ## 2 关键参数与非默认配置
 
@@ -39,14 +39,15 @@
 | 目标运行环境 | Linux / Debian 12（含 arm64） | 定时基准按宿主机本地时区 | `setup.sh`、`web_app.py` |
 | 监听地址与端口 | `BIND_HOST="127.0.0.1"`，`server.port=50914` | 无密码设计，强制仅本机回环监听；远程通过 SSH 端口转发访问 | `web_app.py::BIND_HOST`、`config.example.yaml:4-6` |
 | 探活端点 | `GET /healthz` → `{"ok": true, "running": bool}` | 供 `restart.sh` 判断服务存活与总开关状态 | `web_app.py::Handler.do_GET` |
-| 快照磁盘缓存 | `.snap_cache.json`（已入 `.gitignore`） | 原子缓存最近一次有效快照，服务重启后首屏直接秒出 | `web_app.py::SNAP_CACHE_PATH`、`web_app.py::_set_snap` |
-| 面板 Cookie 与自动回写 | `config.yaml::panel.cookie` | 长期免登录依赖 `remember_web_*` + `XSRF-TOKEN`，请求后服务端自动补发/刷新会话 Cookie 并原子回写 | `config.example.yaml:9-12`、`web_app.py::_persist_cookie` |
+| 快照与运行态缓存 | `.snap_cache.json`、`.runtime_state.json`（均已入 `.gitignore`） | 原子缓存快照与冷却态 `fails`，服务重启后首屏秒出且保留当日风控冷却 | `web_app.py::SNAP_CACHE_PATH`、`web_app.py::RUNTIME_STATE_PATH` |
+| 日志轮转与请求限长 | `web_app.log`（`5MB × 3` 轮转）、`MAX_BODY_BYTES=65536` | `RotatingFileHandler` 防止日志无限增长；POST 限制 64KB 且 500 响应不泄露堆栈 | `web_app.py::_setup_file_logger`、`web_app.py::Handler.do_POST` |
+| 面板 Cookie 与自动回写 | `config.yaml::panel.cookie` | 共享 `SwitchedClient` + `_panel_lock` 串行面板请求，回写时按 key 合并避免并发覆盖 | `switched_core.py::SwitchedClient._panel_lock`、`web_app.py::_persist_cookie` |
 | 服务端渠道能力边界 | 自动：`adfocus`、`linkvertise`；仅展示：`cuty`、`vylo`、`cpx_research` | 服务端不做 Turnstile/PoW/问卷绕过 | `switched_core.py::SUPPORTED_PROVIDERS`、`switched_core.py::MANUAL_ONLY_PROVIDERS` |
 | 渠道轮间隔 | `gap_min=25`（下限 5），`gap_max=60` | 正常入账后轮间随机等待；某渠道失败切到下一可用渠道时走 `3~5s` 快速切换 | `config.example.yaml:20-21`、`web_app.py::start_task` |
-| 失败冷却阶梯与跨天重置 | 1 次 `120s`、2 次 `300s`、3 次及以上 `3600s`；风控 `cool_s` 优先 | 不再永久熔断，到期自动重试；跨自然日自动清空历史失败记录 | `web_app.py::_bump_fail`、`web_app.py::_reset_stale_fails` |
-| 每日定时与随机偏移 | `schedule.time="08:30"`，`jitter_min=30`（范围 `0~120`），触发窗 `30m` | 偏移种子 `sw\|<YYYY-MM-DD>\|<HH:MM>`，按日固定；到点自动打开总开关并写 `last_run_date` | `web_app.py::sched_target_for_day`、`web_app.py::sched_loop` |
+| 失败冷却阶梯与跨天重置 | 1 次 `120s`、2 次 `300s`、3 次及以上 `3600s`；风控 `cool_s` 优先 | 按 `Europe/London` 面板业务日重置失败记录（缺失 tzdata 时回退 UTC），持久化至 `.runtime_state.json` | `web_app.py::_panel_today_str`、`web_app.py::_bump_fail` |
+| 每日定时与随机偏移 | `schedule.time="10:00"`，`jitter_min=30`（范围 `0~120`），触发窗 `30m` | 偏移种子 `sw\|<YYYY-MM-DD>\|<HH:MM>`，按日固定；到点自动打开总开关并写 `last_run_date` | `web_app.py::sched_target_for_day`、`web_app.py::sched_loop` |
 | 会话与 VPS 保活 | `session_interval_min=10`（下限 2），`server_interval_sec=60`（下限 20） | `keepalive_loop` 每 15s 巡检，分别请求 `/tokens` 与 `/vps/<uuid>` | `config.example.yaml:25-29`、`web_app.py::keepalive_loop` |
-| `adfocus` 节拍参数 | `state b` 补足 `8.5s`，`back_url` 补足 `11.0s` | 模拟浏览器停留时长，避免服务端过快拒付 | `switched_core.py::SwitchedClient.run_adfocus` |
+| `adfocus` 节拍参数 | `state b` 补足 `9.6s`，`back_url` 补足 `11.8s` | 模拟浏览器停留时长，避免服务端过快拒付 | `switched_core.py::SwitchedClient.run_adfocus` |
 | `linkvertise` 端点与加密 | `LV_GRAPHQL`、`LV_JS_URL`、`TABOOLA_SYNC`；头部 `>66B` RSA-OAEP(SHA-256) | 匿名可跑，`tasks.lv_auth`/`lv_ut` 为可选增强凭据 | `switched_core.py::LV_GRAPHQL`、`switched_core.py::SwitchedClient.lv_encode` |
 | `linkvertise` 风控与超时 | 最多 `26` 轮、墙钟 `240s`；`remainingWaitingTime > 90s` 冷却 `max(left+60, 300)`；广告停留 `15.6~17.6s` | 匹配官方前端 `15s` 倒计时（`va=15e3`）；遇长等待闸门或连续 2 次同 `WaitTask` 未推进立即止损 | `switched_core.py::SwitchedClient.run_linkvertise` |
 | 虚拟环境安装策略 | `python3 -m venv --system-site-packages .venv` + 清华源 `--only-binary=:all: pycryptodome` | 避免 arm64 源码编译；优先安装预编译 wheel | `setup.sh:5-11` |
@@ -122,7 +123,7 @@ tail -f web_app.log
 - 踩过的坑：再次运行 `bash restart.sh` 误报并发锁冲突 → `nohup` 子进程继承了 `flock` 的 FD 9，追加 `9>&-` 解决（`restart.sh:50`）。
 - 踩过的坑：从浏览器 DevTools Headers 拖选复制 Cookie 被截断为 `…` → 需切换「原始 / Raw」视图复制整行；界面「Cookie与设置」底部已内置示例图与提示，后端亦拦截含省略号的截断串。
 - 脆弱点：`panel.switched.cloud` 若改动 `.pct-way` / `.pct-balance` / `Daily streak` / `var userId` 页面结构或 `/tokens/earn` 路径，`snapshot()` 与直刷会失效。
-- 脆弱点：`STATE["fails"]` 冷却计数与 `_VPS_CACHE` 仅驻留内存，重启后冷却状态清零；频繁重启可能加剧渠道风控。
+- 脆弱点：`_VPS_CACHE` 仅驻留内存，重启后需重新拉取一次 `/vps`；`STATE["fails"]` 已持久化至 `.runtime_state.json`，重启后保留当日冷却状态。
 - 脆弱点：若粘贴的面板 Cookie 缺少 `remember_web_*`，面板会话可能较快过期导致保活与定时任务报 `SessionExpiredError`。
 
 ## 7 当前状态

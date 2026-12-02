@@ -39,6 +39,9 @@ MANUAL_ONLY_PROVIDERS = {
     "cpx_research": "问卷调查，需手动完成",
 }
 
+_LV_KEY_LOCK = threading.Lock()
+_LV_KEY_CACHE: RSA.RsaKey | None = None
+
 LV_Q_GET = """query getContent($identifier: PublicLinkIdentificationInput!, $task_args: TaskArgument) {
   getContent(input: $identifier, task_args: $task_args) {
     ... on ContentAccessTaskSet {
@@ -247,9 +250,11 @@ class SwitchedClient:
     _csrf: str = field(default="", init=False, repr=False)
     _lv_uid: str = field(default="", init=False, repr=False)
     _session: requests.Session = field(init=False, repr=False)
+    _panel_lock: threading.RLock = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.origin = (self.origin or PANEL_ORIGIN_DEFAULT).rstrip("/")
+        self._panel_lock = threading.RLock()
         self._session = requests.Session()
         self._session.headers.update({
             "User-Agent": self.user_agent,
@@ -258,47 +263,55 @@ class SwitchedClient:
         self.load_cookie_str(self.cookie_str)
 
     def load_cookie_str(self, cookie_str: str) -> None:
-        self.cookie_str = (cookie_str or "").strip()
-        host = urlparse(self.origin).hostname or "panel.switched.cloud"
-        self._session.cookies.clear()
-        for k, v in parse_cookie_string(self.cookie_str).items():
-            self._session.cookies.set(k, v, domain=host, path="/")
+        with self._panel_lock:
+            self.cookie_str = (cookie_str or "").strip()
+            host = urlparse(self.origin).hostname or "panel.switched.cloud"
+            self._session.cookies.clear()
+            for k, v in parse_cookie_string(self.cookie_str).items():
+                self._session.cookies.set(k, v, domain=host, path="/")
 
     def export_panel_cookie_str(self) -> str:
-        host = urlparse(self.origin).hostname or "panel.switched.cloud"
-        merged = parse_cookie_string(self.cookie_str)
-        for c in self._session.cookies:
-            if not c.domain or c.domain.lstrip(".") == host or host.endswith("." + c.domain.lstrip(".")):
-                merged[c.name] = c.value
-        return format_cookie_dict(merged)
+        with self._panel_lock:
+            host = urlparse(self.origin).hostname or "panel.switched.cloud"
+            merged = parse_cookie_string(self.cookie_str)
+            for c in self._session.cookies:
+                if not c.domain or c.domain.lstrip(".") == host or host.endswith("." + c.domain.lstrip(".")):
+                    merged[c.name] = c.value
+            return format_cookie_dict(merged)
 
     def _sync_cookies(self) -> None:
-        updated = self.export_panel_cookie_str()
-        if updated and updated != self.cookie_str:
-            self.cookie_str = updated
-            if self.on_cookie_update:
-                self.on_cookie_update(updated)
+        cb: Callable[[str], None] | None = None
+        updated = ""
+        with self._panel_lock:
+            cand = self.export_panel_cookie_str()
+            if cand and cand != self.cookie_str:
+                self.cookie_str = cand
+                updated = cand
+                cb = self.on_cookie_update
+        if cb and updated:
+            cb(updated)
 
     def _abs(self, href: str) -> str:
         return urljoin(self.origin + "/", href or "")
 
     def _panel_get(self, path_or_url: str, *, allow_redirects: bool = True) -> requests.Response:
-        if not self.cookie_str:
-            raise SessionExpiredError("未配置 panel.switched.cloud Cookie")
         url = path_or_url if path_or_url.startswith("http") else self._abs(path_or_url)
         last_exc: Exception | None = None
         r: requests.Response | None = None
-        for attempt in range(2):
-            try:
-                r = self._session.get(url, timeout=self.timeout, allow_redirects=allow_redirects)
-                break
-            except requests.RequestException as exc:
-                last_exc = exc
-                if attempt == 0:
-                    time.sleep(1.5)
-        if r is None:
-            raise RuntimeError(f"面板网络请求异常: {last_exc}") from last_exc
-        self._sync_cookies()
+        with self._panel_lock:
+            if not self.cookie_str:
+                raise SessionExpiredError("未配置 panel.switched.cloud Cookie")
+            for attempt in range(2):
+                try:
+                    r = self._session.get(url, timeout=self.timeout, allow_redirects=allow_redirects)
+                    break
+                except requests.RequestException as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        time.sleep(1.5)
+            if r is None:
+                raise RuntimeError(f"面板网络请求异常: {last_exc}") from last_exc
+            self._sync_cookies()
         if r.status_code == 401 or (r.history and "/login" in r.url) or "/login" in urlparse(r.url).path:
             raise SessionExpiredError("面板会话已失效（跳转到 /login），请重新粘贴 Cookie")
         if r.status_code >= 400:
@@ -440,14 +453,15 @@ class SwitchedClient:
         s = (snap or self.snapshot()).get("streak") or {}
         if not s.get("claimable") or not s.get("action"):
             return {"ok": True, "claimed": False, "info": f"连签当前状态：{s.get('text', '–')}"}
-        r = self._session.post(
-            s["action"],
-            data={"_token": s.get("token") or self._csrf},
-            headers={"Referer": f"{self.origin}/tokens"},
-            timeout=self.timeout,
-            allow_redirects=True,
-        )
-        self._sync_cookies()
+        with self._panel_lock:
+            r = self._session.post(
+                s["action"],
+                data={"_token": s.get("token") or self._csrf},
+                headers={"Referer": f"{self.origin}/tokens"},
+                timeout=self.timeout,
+                allow_redirects=True,
+            )
+            self._sync_cookies()
         if r.status_code >= 400:
             raise RuntimeError(f"连签提交失败 HTTP {r.status_code}")
         return {"ok": True, "claimed": True, "info": "连签奖励已领取"}
@@ -456,16 +470,17 @@ class SwitchedClient:
         last_exc: Exception | None = None
         for attempt in range(2):
             try:
-                r = self._session.get(
-                    url,
-                    headers={
-                        "Referer": self.origin + "/",
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    },
-                    timeout=self.timeout,
-                    allow_redirects=True,
-                )
-                self._sync_cookies()
+                with self._panel_lock:
+                    r = self._session.get(
+                        url,
+                        headers={
+                            "Referer": self.origin + "/",
+                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        },
+                        timeout=self.timeout,
+                        allow_redirects=True,
+                    )
+                    self._sync_cookies()
                 return r.status_code < 400
             except requests.RequestException as exc:
                 last_exc = exc
@@ -478,17 +493,18 @@ class SwitchedClient:
                     stop_event: threading.Event | None = None) -> bool:
         self.snapshot()
         t0 = time.monotonic()
-        r = self._session.post(
-            f"{self.origin}/tokens/earn",
-            data={"_token": self._csrf, "provider": "adfocus"},
-            headers={
-                "Referer": f"{self.origin}/tokens",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            },
-            timeout=self.timeout,
-            allow_redirects=False,
-        )
-        self._sync_cookies()
+        with self._panel_lock:
+            r = self._session.post(
+                f"{self.origin}/tokens/earn",
+                data={"_token": self._csrf, "provider": "adfocus"},
+                headers={
+                    "Referer": f"{self.origin}/tokens",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                },
+                timeout=self.timeout,
+                allow_redirects=False,
+            )
+            self._sync_cookies()
         if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
             entry_url = urljoin(self.origin + "/", r.headers["Location"])
             html = ""
@@ -602,18 +618,24 @@ class SwitchedClient:
 
     # ---------------- linkvertise GraphQL 纯 HTTP 直刷 ----------------
     def _lv_public_key(self) -> RSA.RsaKey:
+        global _LV_KEY_CACHE
         if self._lv_key is not None:
             return self._lv_key
-        r = requests.get(LV_JS_URL, headers={"User-Agent": self.user_agent}, timeout=20)
-        r.raise_for_status()
-        m = re.search(r"-----BEGIN PUBLIC KEY-----([\s\S]*?)-----END PUBLIC KEY-----", r.text or "")
-        if not m:
-            raise ProviderError("linkvertise.js 未解析到公钥")
-        body = re.sub(r"\\[nrt]", "", m.group(1))
-        body = re.sub(r"\s+", "", body)
-        pem = "-----BEGIN PUBLIC KEY-----\n" + body + "\n-----END PUBLIC KEY-----"
-        self._lv_key = RSA.import_key(pem)
-        return self._lv_key
+        with _LV_KEY_LOCK:
+            if _LV_KEY_CACHE is not None:
+                self._lv_key = _LV_KEY_CACHE
+                return _LV_KEY_CACHE
+            r = requests.get(LV_JS_URL, headers={"User-Agent": self.user_agent}, timeout=20)
+            r.raise_for_status()
+            m = re.search(r"-----BEGIN PUBLIC KEY-----([\s\S]*?)-----END PUBLIC KEY-----", r.text or "")
+            if not m:
+                raise ProviderError("linkvertise.js 未解析到公钥")
+            body = re.sub(r"\\[nrt]", "", m.group(1))
+            body = re.sub(r"\s+", "", body)
+            pem = "-----BEGIN PUBLIC KEY-----\n" + body + "\n-----END PUBLIC KEY-----"
+            _LV_KEY_CACHE = RSA.import_key(pem)
+            self._lv_key = _LV_KEY_CACHE
+            return _LV_KEY_CACHE
 
     def lv_encode(self, target_url: str) -> str:
         """复刻 linkvertise.js：前 ~66 字节 RSA-OAEP(SHA-256)，其余原样拼接。"""

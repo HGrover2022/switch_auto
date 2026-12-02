@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import random
 import re
@@ -17,10 +19,14 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
 
 import yaml
 
@@ -31,17 +37,49 @@ from switched_core import (  # noqa: E402
     ProviderError,
     SessionExpiredError,
     SwitchedClient,
+    format_cookie_dict,
+    parse_cookie_string,
 )
 
 CONFIG_PATH = ROOT / "config.yaml"
 EXAMPLE_PATH = ROOT / "config.example.yaml"
 COOKIE_GUIDE_PATH = ROOT / "assets" / "cookie_guide.png"
 SNAP_CACHE_PATH = ROOT / ".snap_cache.json"
-BIND_HOST = "127.0.0.1"
+RUNTIME_STATE_PATH = ROOT / ".runtime_state.json"
+LOG_PATH = ROOT / "web_app.log"
+BIND_HOST = "0.0.0.0"
 MAX_LOGS = 400
+MAX_BODY_BYTES = 64 * 1024
 
 CFG_LOCK = threading.RLock()
 STATE_LOCK = threading.RLock()
+CLIENT_LOCK = threading.RLock()
+_SHARED_CLIENT: SwitchedClient | None = None
+_SHARED_CLIENT_SIG: tuple[str, str, int] | None = None
+
+try:
+    PANEL_TZ = ZoneInfo("Europe/London") if ZoneInfo is not None else timezone.utc
+except Exception:
+    PANEL_TZ = timezone.utc
+
+
+def _setup_file_logger() -> logging.Logger:
+    logger = logging.getLogger("switch_cloud")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not logger.handlers:
+        handler = RotatingFileHandler(
+            LOG_PATH,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logger.addHandler(handler)
+    return logger
+
+
+_FILE_LOGGER = _setup_file_logger()
 
 STATE: dict = {
     "running": False,   # 唯一总开关状态
@@ -72,7 +110,12 @@ def log_line(msg: str) -> None:
         STATE["logs"].append(line)
         del STATE["logs"][:-MAX_LOGS]
         STATE["log_seq"] += 1
-    print(f"[{ts:%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
+    try:
+        _FILE_LOGGER.info("%s", msg)
+    except Exception:
+        pass
+    if sys.stdout.isatty():
+        print(f"[{ts:%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -110,7 +153,7 @@ def _default_cfg() -> dict:
         },
         "schedule": {
             "enabled": False,
-            "time": "08:30",
+            "time": "10:00",
             "jitter_min": 30,
             "last_run_date": "",
             "last_streak_date": "",
@@ -164,6 +207,25 @@ def _save_snap_cache(snap: dict) -> None:
         pass
 
 
+def _load_runtime_state() -> dict:
+    if not RUNTIME_STATE_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(RUNTIME_STATE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_runtime_state() -> None:
+    with STATE_LOCK:
+        payload = {"fails": copy.deepcopy(STATE["fails"])}
+    try:
+        atomic_write(RUNTIME_STATE_PATH, json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
+
+
 def _set_snap(snap: dict, msg: str | None = None) -> None:
     with STATE_LOCK:
         STATE["snap"] = snap
@@ -183,6 +245,19 @@ def _bootstrap() -> None:
         with STATE_LOCK:
             STATE["snap"] = cached
             STATE["session_msg"] = f"缓存（{cached.get('checked_at', '未知')}）"
+    rt = _load_runtime_state()
+    if isinstance(rt.get("fails"), dict):
+        today = _panel_today_str()
+        valid_fails = {
+            k: v for k, v in rt["fails"].items()
+            if isinstance(v, dict) and (not v.get("day") or v.get("day") == today)
+        }
+        with STATE_LOCK:
+            STATE["fails"] = valid_fails
+
+
+def _panel_today_str() -> str:
+    return datetime.now(PANEL_TZ).date().isoformat()
 
 
 _bootstrap()
@@ -191,25 +266,50 @@ _bootstrap()
 def _persist_cookie(new_cookie: str) -> None:
     with CFG_LOCK:
         cfg = load_cfg()
-        if cfg["panel"].get("cookie") != new_cookie:
-            cfg["panel"]["cookie"] = new_cookie
+        old_ck = cfg["panel"].get("cookie") or ""
+        merged = parse_cookie_string(old_ck)
+        merged.update(parse_cookie_string(new_cookie))
+        merged_str = format_cookie_dict(merged)
+        if merged_str and merged_str != old_ck:
+            cfg["panel"]["cookie"] = merged_str
             save_cfg(cfg)
 
 
+def _reset_shared_client() -> None:
+    global _SHARED_CLIENT, _SHARED_CLIENT_SIG
+    with CLIENT_LOCK:
+        _SHARED_CLIENT = None
+        _SHARED_CLIENT_SIG = None
+
+
 def make_client(cfg: dict | None = None) -> SwitchedClient:
+    global _SHARED_CLIENT, _SHARED_CLIENT_SIG
     c = cfg or load_cfg()
     p = c["panel"]
-    return SwitchedClient(
-        origin=p.get("origin") or "https://panel.switched.cloud",
-        cookie_str=p.get("cookie") or "",
-        user_agent=p.get("user_agent") or "",
-        timeout=int(p.get("timeout") or 30),
-        on_cookie_update=_persist_cookie,
-    )
+    origin = (p.get("origin") or "https://panel.switched.cloud").rstrip("/")
+    ua = p.get("user_agent") or ""
+    timeout = int(p.get("timeout") or 30)
+    cookie_str = (p.get("cookie") or "").strip()
+    sig = (origin, ua, timeout)
+    with CLIENT_LOCK:
+        if _SHARED_CLIENT is None or _SHARED_CLIENT_SIG != sig:
+            _SHARED_CLIENT = SwitchedClient(
+                origin=origin,
+                cookie_str=cookie_str,
+                user_agent=ua,
+                timeout=timeout,
+                on_cookie_update=_persist_cookie,
+            )
+            _SHARED_CLIENT_SIG = sig
+        elif cookie_str and not _SHARED_CLIENT.cookie_str:
+            _SHARED_CLIENT.load_cookie_str(cookie_str)
+        return _SHARED_CLIENT
 
 
-def do_refresh_snap() -> dict:
+def do_refresh_snap(_from_async: bool = False) -> dict:
     with STATE_LOCK:
+        if not _from_async and STATE["refreshing"]:
+            return {"ok": True, "refreshing": True, "info": "正在后台刷新中"}
         STATE["refreshing"] = True
     try:
         client = make_client()
@@ -240,26 +340,30 @@ def trigger_refresh_async() -> dict:
         STATE["refreshing"] = True
 
     def _bg() -> None:
-        do_refresh_snap()
+        do_refresh_snap(_from_async=True)
 
     threading.Thread(target=_bg, daemon=True).start()
     return {"ok": True, "refreshing": True, "info": "已触发后台刷新"}
 
 
 def _today_str() -> str:
-    return datetime.now().date().isoformat()
+    return _panel_today_str()
 
 
 def _reset_stale_fails() -> None:
-    today = _today_str()
+    today = _panel_today_str()
+    changed = False
     with STATE_LOCK:
         stale = [k for k, v in STATE["fails"].items() if v.get("day") and v.get("day") != today]
         for k in stale:
             STATE["fails"].pop(k, None)
+            changed = True
+    if changed:
+        _save_runtime_state()
 
 
 def _bump_fail(provider: str, reason: str, cool_s: int = 0) -> None:
-    today = _today_str()
+    today = _panel_today_str()
     with STATE_LOCK:
         f = STATE["fails"].get(provider) or {"n": 0, "until": 0.0, "day": today}
         if f.get("day") != today:
@@ -269,17 +373,19 @@ def _bump_fail(provider: str, reason: str, cool_s: int = 0) -> None:
         f["until"] = time.time() + wait
         f["day"] = today
         STATE["fails"][provider] = f
+    _save_runtime_state()
     till = datetime.fromtimestamp(f["until"]).strftime("%H:%M")
     log_line(f"[{provider}] 失败({f['n']})：{reason} → 冷却 {wait}s（预计 {till} 重试）")
 
 
 def _clear_fail(provider: str) -> None:
     with STATE_LOCK:
-        STATE["fails"][provider] = {"n": 0, "until": 0.0, "day": _today_str()}
+        STATE["fails"][provider] = {"n": 0, "until": 0.0, "day": _panel_today_str()}
+    _save_runtime_state()
 
 
 def _fail_until(provider: str) -> float:
-    today = _today_str()
+    today = _panel_today_str()
     with STATE_LOCK:
         f = STATE["fails"].get(provider) or {}
     if f.get("day") and f.get("day") != today:
@@ -525,7 +631,7 @@ def next_sched_text(cfg: dict) -> str:
     sc = cfg.get("schedule") or {}
     if not sc.get("enabled"):
         return "未启用"
-    hhmm = str(sc.get("time") or "08:30")
+    hhmm = str(sc.get("time") or "10:00")
     if not re.fullmatch(r"\d{1,2}:\d{2}", hhmm):
         return "时间格式无效"
     now = datetime.now()
@@ -549,7 +655,7 @@ def sched_loop() -> None:
             sc = cfg.get("schedule") or {}
             if not sc.get("enabled"):
                 continue
-            hhmm = str(sc.get("time") or "08:30")
+            hhmm = str(sc.get("time") or "10:00")
             if not re.fullmatch(r"\d{1,2}:\d{2}", hhmm):
                 continue
             now = datetime.now().replace(second=0, microsecond=0)
@@ -656,6 +762,7 @@ def do_update_cfg(payload: dict) -> dict:
             cleaned = re.sub(r"[\r\n\t]+", " ", cleaned).strip()
             cfg["panel"]["cookie"] = cleaned
             _VPS_CACHE = None
+            _reset_shared_client()
         if isinstance(payload.get("tasks"), dict):
             t = payload["tasks"]
             for k in ("streak", "adfocus", "linkvertise"):
@@ -801,7 +908,7 @@ PAGE = r"""<!doctype html>
       <h2>每日定时打开总开关</h2>
       <div class="chk"><input id="sc_en" type="checkbox"><label for="sc_en" style="margin:0">启用每日定时自动打开总开关</label></div>
       <div class="row">
-        <div><label>基准时间（HH:MM）</label><input id="sc_time" placeholder="08:30"></div>
+        <div><label>基准时间（HH:MM）</label><input id="sc_time" placeholder="10:00"></div>
         <div><label>随机偏移（±分钟）</label><input id="sc_jit" type="number" value="30"></div>
       </div>
       <h2 style="margin-top:20px">任务开关</h2>
@@ -875,7 +982,7 @@ async function loadCfg() {
   const c = d.cfg;
   $('ckstat').textContent = c.panel.has_cookie ? ('已配置 Cookie（长度 ' + c.panel.cookie_len + '）') : '尚未配置 Cookie';
   $('sc_en').checked = !!c.schedule.enabled;
-  $('sc_time').value = c.schedule.time || '08:30';
+  $('sc_time').value = c.schedule.time || '10:00';
   $('sc_jit').value = c.schedule.jitter_min ?? 30;
   $('t_streak').checked = !!c.tasks.streak;
   $('t_adfocus').checked = !!c.tasks.adfocus;
@@ -1031,7 +1138,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._json({"ok": False, "info": "invalid content-length"}, 400)
+            return
+        if length < 0:
+            self._json({"ok": False, "info": "invalid content-length"}, 400)
+            return
+        if length > MAX_BODY_BYTES:
+            self._json({"ok": False, "info": f"payload too large (max {MAX_BODY_BYTES} bytes)"}, 413)
+            return
+        try:
             payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                self._json({"ok": False, "info": "json body must be an object"}, 400)
+                return
         except Exception:
             self._json({"ok": False, "info": "bad json"}, 400)
             return
@@ -1048,8 +1168,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(stop_task())
             else:
                 self._json({"ok": False, "info": "not found"}, 404)
-        except Exception:
-            self._json({"ok": False, "info": traceback.format_exc()}, 500)
+        except Exception as exc:
+            log_line(f"[api] {self.path} 未捕获异常：{exc}\n{traceback.format_exc()}")
+            self._json({"ok": False, "info": "服务器内部错误，请查看运行日志"}, 500)
 
     def log_message(self, fmt: str, *args) -> None:
         pass
@@ -1061,7 +1182,7 @@ def main() -> None:
     threading.Thread(target=sched_loop, daemon=True).start()
     threading.Thread(target=keepalive_loop, daemon=True).start()
     server = ThreadingHTTPServer((BIND_HOST, port), Handler)
-    print(f"switched.cloud 定时签到控制台已启动（{BIND_HOST}:{port}，Ctrl+C 停止）", flush=True)
+    log_line(f"switched.cloud 定时签到控制台已启动（{BIND_HOST}:{port}）")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
